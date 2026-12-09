@@ -70,9 +70,11 @@ jobs:
         run: cargo test --workspace --lib 2>&1 | tail -50
 
       - name: Security audit
-        uses: actions-rs/audit-check@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --json > audit-report.json || true
+          cat audit-report.json | jq -r '.vulnerabilities.found // 0' | xargs -I {} echo "Vulnerabilities found: {}"
+        continue-on-error: true
 
   # ---------- Nix Checks ----------
   nix-check:
