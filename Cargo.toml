@@ -25,6 +25,7 @@ authors = ["Your Name <your@email.com>"]
 # Core
 tokio = { version = "1.38", features = ["full", "tracing"] }
 tracing = { version = "0.1", features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 anyhow = "1.0"
 thiserror = "1.0"
 serde = { version = "1.0", features = ["derive"] }
