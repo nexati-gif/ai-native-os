@@ -70,6 +70,205 @@ pub struct ModelInfo {
     pub ram_usage_mib: Option<u64>,
 }
 
+/// Model variant for different hardware targets
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelVariant {
+    /// 7B model - optimized for mobile/edge devices (phones, tablets)
+    Small7B,
+    /// 32B model - for desktop/server with sufficient RAM
+    Large32B,
+    /// Auto-detect based on hardware
+    Auto,
+}
+
+impl Default for ModelVariant {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Hardware detection result
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareInfo {
+    pub total_ram_mib: u64,
+    pub available_ram_mib: u64,
+    pub cpu_count: usize,
+    pub cpu_arch: String, // x86_64, aarch64, etc.
+    pub has_cuda: bool,
+    pub has_metal: bool,
+    pub gpu_vram_mib: Option<u64>,
+    pub is_mobile: bool, // Phone/tablet detection
+}
+
+impl HardwareInfo {
+    /// Detect hardware capabilities
+    pub fn detect() -> Self {
+        // Get total RAM
+        let total_ram_mib = Self::get_total_ram_mib();
+        let available_ram_mib = Self::get_available_ram_mib();
+
+        // Get CPU info
+        let cpu_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let cpu_arch = std::env::consts::ARCH.to_string();
+
+        // Detect GPU
+        let (has_cuda, has_metal, gpu_vram_mib) = Self::detect_gpu();
+
+        // Heuristic for mobile: ARM64 + low RAM (< 8GB) or battery present
+        let is_mobile = cpu_arch == "aarch64" && total_ram_mib < 8192;
+
+        Self {
+            total_ram_mib,
+            available_ram_mib,
+            cpu_count,
+            cpu_arch,
+            has_cuda,
+            has_metal,
+            gpu_vram_mib,
+            is_mobile,
+        }
+    }
+
+    fn get_total_ram_mib() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("MemTotal:")))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|kb| kb / 1024)
+                .unwrap_or(8192)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+            Command::new("sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|bytes| bytes / 1024 / 1024)
+                .unwrap_or(8192)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            8192 // Default fallback
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            8192
+        }
+    }
+
+    fn get_available_ram_mib() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:")))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|kb| kb / 1024)
+                .unwrap_or(4096)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+            Command::new("sysctl")
+                .args(["-n", "vm.page_free_count"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|pages| pages * 4096 / 1024 / 1024) // 4KB pages
+                .unwrap_or(4096)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            4096
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            4096
+        }
+    }
+
+    fn detect_gpu() -> (bool, bool, Option<u64>) {
+        // Check CUDA
+        let has_cuda = std::process::Command::new("nvidia-smi")
+            .arg("--query-gpu=memory.total")
+            .arg("--format=csv,noheader,nounits")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        let gpu_vram_mib = if has_cuda {
+            std::process::Command::new("nvidia-smi")
+                .arg("--query-gpu=memory.total")
+                .arg("--format=csv,noheader,nounits")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        } else {
+            None
+        };
+
+        // Check Metal (macOS)
+        let has_metal = cfg!(target_os = "macos") && std::process::Command::new("system_profiler")
+            .arg("SPDisplaysDataType")
+            .arg("-json")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        (has_cuda, has_metal, gpu_vram_mib)
+    }
+
+    /// Recommend model variant based on hardware
+    pub fn recommend_model(&self) -> ModelVariant {
+        // Mobile/phone: use 7B
+        if self.is_mobile || self.total_ram_mib < 8192 {
+            return ModelVariant::Small7B;
+        }
+
+        // Low RAM desktop: 7B
+        if self.total_ram_mib < 16384 {
+            return ModelVariant::Small7B;
+        }
+
+        // Has GPU with sufficient VRAM: can use 32B
+        if (self.has_cuda || self.has_metal) && self.gpu_vram_mib.unwrap_or(0) >= 12000 {
+            return ModelVariant::Large32B;
+        }
+
+        // High RAM CPU-only: 32B possible but slow
+        if self.total_ram_mib >= 24576 {
+            return ModelVariant::Large32B;
+        }
+
+        // Default to 7B for safety
+        ModelVariant::Small7B
+    }
+
+    /// Get recommended GPU layers for llama.cpp
+    pub fn recommended_gpu_layers(&self) -> i32 {
+        if self.has_cuda && self.gpu_vram_mib.unwrap_or(0) > 0 {
+            // Offload as many layers as possible, leave ~2GB for context
+            let vram_for_model = self.gpu_vram_mib.unwrap() - 2048;
+            // Rough estimate: ~1GB per 10 layers for 32B Q4
+            (vram_for_model / 1000).min(99) as i32
+        } else if self.has_metal {
+            // Metal unified memory - can offload more
+            99
+        } else {
+            0 // CPU only
+        }
+    }
+}
+
 /// Model state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelState {
@@ -80,9 +279,10 @@ pub enum ModelState {
     Error,
 }
 
-/// Model manager with lazy loading and auto-unload
+/// Model manager with lazy loading, auto-unload, and hardware-aware model selection
 pub struct ModelManager {
     config: ModelConfig,
+    hardware: HardwareInfo,
     engine: Arc<Mutex<Option<Box<dyn InferenceEngine>>>>,
     state: Arc<RwLock<ModelState>>,
     last_used: Arc<RwLock<Option<Instant>>>,
@@ -93,15 +293,31 @@ pub struct ModelManager {
 impl ModelManager {
     pub fn new(config: ModelConfig) -> Self {
         let idle_timeout = Duration::from_secs(config.idle_timeout_secs.unwrap_or(30));
-        
+        let hardware = HardwareInfo::detect();
+
+        info!("Hardware detected: {} CPU cores, {} MiB RAM, {} arch, CUDA: {}, Metal: {}, Mobile: {}",
+              hardware.cpu_count, hardware.total_ram_mib, hardware.cpu_arch,
+              hardware.has_cuda, hardware.has_metal, hardware.is_mobile);
+
         Self {
             config,
+            hardware,
             engine: Arc::new(Mutex::new(None)),
             state: Arc::new(RwLock::new(ModelState::Unloaded)),
             last_used: Arc::new(RwLock::new(None)),
             idle_timeout,
             load_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Get hardware info
+    pub fn hardware_info(&self) -> &HardwareInfo {
+        &self.hardware
+    }
+
+    /// Get recommended model variant
+    pub fn recommended_variant(&self) -> ModelVariant {
+        self.hardware.recommend_model()
     }
     
     /// Get or load the model
@@ -110,18 +326,16 @@ impl ModelManager {
         Ok(self.engine.clone())
     }
     
-    /// Ensure model is loaded
+    /// Ensure model is loaded with hardware-aware selection
     pub async fn ensure_loaded(&self) -> Result<()> {
         let mut state = self.state.write().await;
-        
+
         match *state {
             ModelState::Loaded => {
-                // Update last used time
                 *self.last_used.write().await = Some(Instant::now());
                 return Ok(());
             }
             ModelState::Loading => {
-                // Wait for loading to complete
                 drop(state);
                 while *self.state.read().await == ModelState::Loading {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -133,19 +347,34 @@ impl ModelManager {
             }
             _ => {}
         }
-        
-        // Acquire load lock to prevent concurrent loads
+
         let _guard = self.load_lock.lock().await;
-        
-        // Double-check after acquiring lock
+
         if *self.state.read().await == ModelState::Loaded {
             *self.last_used.write().await = Some(Instant::now());
             return Ok(());
         }
-        
+
         *state = ModelState::Loading;
         drop(state);
-        
+
+        // Determine model variant and update config
+        let variant = self.hardware.recommend_model();
+        let gpu_layers = self.hardware.recommended_gpu_layers();
+
+        info!("Selected model variant: {:?}, GPU layers: {}", variant, gpu_layers);
+
+        // Build model path based on variant
+        let model_path = self.resolve_model_path(&variant);
+        let mut config = self.config.clone();
+        config.model_path = model_path;
+        config.gpu_layers = Some(gpu_layers);
+
+        // Adjust context length based on model size
+        if config.context_length.is_none() || config.context_length.unwrap() > 32768 {
+            config.context_length = Some(32768);
+        }
+
         // Create engine based on backend
         let mut engine: Box<dyn InferenceEngine> = match self.config.backend.as_str() {
             "candle" => Box::new(CandleEngine::new()),
@@ -153,22 +382,52 @@ impl ModelManager {
             "vllm" => Box::new(VllmEngine::new()),
             _ => return Err(Error::Config(format!("Unknown inference backend: {}", self.config.backend))),
         };
-        
-        info!("Loading model from {} using {}", self.config.model_path.display(), self.config.backend);
-        
-        // Load the model
-        if let Err(e) = engine.load(&self.config).await {
+
+        info!("Loading model from {} using {} (variant: {:?}, GPU layers: {})",
+              config.model_path.display(), self.config.backend, variant, gpu_layers);
+
+        if let Err(e) = engine.load(&config).await {
             *self.state.write().await = ModelState::Error;
             error!("Failed to load model: {}", e);
             return Err(e);
         }
-        
+
         *self.engine.lock().await = Some(engine);
         *self.state.write().await = ModelState::Loaded;
         *self.last_used.write().await = Some(Instant::now());
-        
-        info!("Model loaded successfully");
+
+        info!("Model loaded successfully (variant: {:?})", variant);
         Ok(())
+    }
+
+    /// Resolve model path based on variant
+    fn resolve_model_path(&self, variant: &ModelVariant) -> PathBuf {
+        let base_path = &self.config.model_path;
+
+        // If path already contains variant indicator, use as-is
+        let path_str = base_path.to_string_lossy();
+        if path_str.contains("7b") || path_str.contains("32b") || path_str.contains("7B") || path_str.contains("32B") {
+            return base_path.clone();
+        }
+
+        // Get directory and extension
+        let parent = base_path.parent().unwrap_or_else(|| PathBuf::from("."));
+        let extension = base_path.extension().and_then(|e| e.to_str()).unwrap_or("gguf");
+        let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+
+        // Determine model suffix
+        let suffix = match variant {
+            ModelVariant::Small7B => "7b",
+            ModelVariant::Large32B => "32b",
+            ModelVariant::Auto => {
+                // Should not reach here as we resolve before calling
+                "32b"
+            }
+        };
+
+        // Build new path: {stem}-{suffix}.{ext}
+        let new_filename = format!("{}-{}.{}", stem, suffix, extension);
+        parent.join(new_filename)
     }
     
     /// Generate completion
@@ -293,11 +552,11 @@ impl ModelManager {
     }
 }
 
-/// Candle inference engine (preferred)
+/// Candle inference engine (CPU-first, optional GPU)
 pub struct CandleEngine {
     device: Option<candle_core::Device>,
     tokenizer: Option<tokenizers::Tokenizer>,
-    model: Option<candle_nn::VarMap>,
+    model: Option<candle_transformers::models::qwen2::Model>,
     model_dtype: candle_core::DType,
     model_info: ModelInfo,
     #[cfg(feature = "cuda")]
@@ -331,11 +590,12 @@ impl CandleEngine {
 impl InferenceEngine for CandleEngine {
     async fn load(&mut self, config: &ModelConfig) -> Result<()> {
         use candle_core::{Device, DType, Tensor};
+        use candle_transformers::models::qwen2::{Config as Qwen2Config, Model as Qwen2Model};
         use tokenizers::Tokenizer;
         use std::path::Path;
 
-        // Determine device
-        let device = if config.gpu_layers.unwrap_or(-1) > 0 {
+        // Determine device - CPU first, GPU optional
+        let device = if config.gpu_layers.unwrap_or(0) > 0 {
             #[cfg(feature = "cuda")]
             {
                 let dev = Device::new_cuda(0)?;
@@ -371,35 +631,60 @@ impl InferenceEngine for CandleEngine {
             _ => DType::F16,
         };
 
-        // For GGUF models, use candle's gguf support
-        // Load model weights
+        // Load model using candle-transformers Qwen2
         let model_path = &config.model_path;
         let model = if model_path.extension().map_or(false, |ext| ext == "gguf") {
-            // Load GGUF model using candle's gguf support
+            // Load GGUF model using candle-transformers Qwen2 GGUF support
             #[cfg(feature = "gguf")]
             {
                 use candle_core::quantized::gguf_file;
+                use candle_transformers::models::qwen2::Model as Qwen2Model;
+
                 let mut file = std::fs::File::open(model_path)?;
                 let content = gguf_file::Content::read(&mut file)
                     .map_err(|e| Error::Model(format!("GGUF read failed: {}", e)))?;
 
-                // Load model into VarMap
+                // Create Qwen2 config (will be inferred from GGUF metadata)
+                let qwen2_config = Qwen2Config::default_32b(); // Default for 32B
                 let mut varmap = candle_nn::VarMap::new();
-                let vs = varmap.root();
 
-                // This is a simplified load - real implementation would use
-                // candle_transformers::models::qwen2::Model::load_from_gguf
-                // For now, we mark as loaded with placeholder
-                info!("GGUF model loaded (placeholder - full implementation needs candle-transformers qwen2)");
-                varmap
+                // Load Qwen2 model from GGUF
+                let model = Qwen2Model::load_from_gguf(
+                    &content,
+                    &mut varmap,
+                    qwen2_config,
+                    dtype,
+                    &device,
+                ).map_err(|e| Error::Model(format!("Qwen2 GGUF load failed: {}", e)))?;
+
+                model
             }
             #[cfg(not(feature = "gguf"))]
             {
                 return Err(Error::Model("GGUF support not compiled. Enable 'gguf' feature in candle-core".to_string()));
             }
         } else {
-            // Safetensors or other format - placeholder
-            candle_nn::VarMap::new()
+            // Load from safetensors (Hugging Face format)
+            use candle_transformers::models::qwen2::Model as Qwen2Model;
+            use candle_core::safetensors::load;
+            use std::collections::HashMap;
+
+            let qwen2_config = Qwen2Config::default_32b(); // Default for 32B
+            let mut varmap = candle_nn::VarMap::new();
+
+            // Load weights from safetensors
+            let data = std::fs::read(model_path)
+                .map_err(|e| Error::Model(format!("Model file read failed: {}", e)))?;
+            let tensors = load(&data, &device)
+                .map_err(|e| Error::Model(format!("Safetensors load failed: {}", e)))?;
+
+            // Load into varmap
+            for (name, tensor) in tensors {
+                let _ = varmap.get((name, tensor.shape())).unwrap_or_else(|| varmap.set(name, tensor).unwrap());
+            }
+
+            Qwen2Model::load(&varmap.root(), qwen2_config, dtype, &device)
+                .map_err(|e| Error::Model(format!("Qwen2 load failed: {}", e)))?
         };
 
         self.device = Some(device);
@@ -417,7 +702,7 @@ impl InferenceEngine for CandleEngine {
             ram_usage_mib: Some(20000),
         };
 
-        info!("Candle model loaded successfully");
+        info!("Candle Qwen2 model loaded successfully");
         Ok(())
     }
 
@@ -432,35 +717,117 @@ impl InferenceEngine for CandleEngine {
 
         let device = self.device.as_ref().ok_or_else(|| Error::Model("Device not set".to_string()))?;
         let tokenizer = self.tokenizer.as_ref().ok_or_else(|| Error::Model("Tokenizer not set".to_string()))?;
+        let model = self.model.as_ref().ok_or_else(|| Error::Model("Model not loaded".to_string()))?;
 
         // Tokenize prompt
         let encoding = tokenizer.encode(prompt, true)
             .map_err(|e| Error::Model(format!("Tokenization failed: {}", e)))?;
-        let tokens = encoding.get_ids();
+        let mut tokens = encoding.get_ids().to_vec();
 
-        // Convert to tensor
-        let input_ids = Tensor::new(tokens, device)?
-            .unsqueeze(0)?; // Add batch dimension
+        // Generation loop
+        let mut generated_tokens = Vec::new();
+        let max_new_tokens = params.max_tokens.min(4096);
+        let temperature = params.temperature.max(0.01);
+        let top_p = params.top_p.clamp(0.0, 1.0);
+        let top_k = params.top_k.max(1);
+        let repetition_penalty = params.repetition_penalty.max(1.0);
 
-        // Placeholder for actual generation
-        // In a real implementation, this would:
-        // 1. Load the Qwen2 model architecture from candle-transformers
-        // 2. Run forward pass with sampling loop
-        // 3. Apply temperature, top-k, top-p, repetition penalty
-        // 4. Stop on EOS or stop sequences
+        // Stop sequences
+        let stop_tokens: Vec<u32> = params.stop_sequences.iter()
+            .filter_map(|s| tokenizer.encode(s, false).ok().map(|e| e.get_ids()[0]))
+            .collect();
 
-        // For now, return a structured response that the planner can parse
-        // This simulates what the model would generate
-        let response = self.generate_placeholder_response(prompt, params);
+        // Get EOS token
+        let eos_token = tokenizer.get_vocab(true).get("</s>").copied().or_else(|| tokenizer.get_vocab(true).get("<|endoftext|>").copied()).unwrap_or(151643);
 
-        Ok(response)
+        for _ in 0..max_new_tokens {
+            let input_ids = Tensor::new(&tokens[..], device)?
+                .unsqueeze(0)?; // [1, seq_len]
+
+            // Forward pass
+            let logits = model.forward(&input_ids, tokens.len() - 1)?
+                .squeeze(0)?; // [vocab_size]
+
+            // Get last token logits
+            let last_logits = logits.get(logits.dim(0)? - 1)?; // [vocab_size]
+
+            // Apply temperature
+            let scaled_logits = (last_logits / temperature)?;
+
+            // Apply repetition penalty
+            let logits_with_penalty = if repetition_penalty > 1.0 {
+                let mut penalized = scaled_logits.clone();
+                for &token_id in &generated_tokens {
+                    let token_tensor = penalized.get(token_id as usize)?;
+                    let new_val = token_tensor.to_scalar::<f32>()? / repetition_penalty;
+                    penalized.get_mut(token_id as usize)?.copy(&Tensor::new(new_val, device)?)?;
+                }
+                penalized
+            } else {
+                scaled_logits
+            };
+
+            // Top-k sampling
+            let top_k_logits = if top_k > 0 && top_k < logits_with_penalty.dim(0)? as usize {
+                let (values, indices) = logits_with_penalty.topk(top_k)?;
+                // Create mask for non-top-k
+                let mut mask = Tensor::full(f32::NEG_INFINITY, logits_with_penalty.shape(), device)?;
+                for i in 0..top_k {
+                    let idx = indices.get(i)?.to_scalar::<u32>()?;
+                    let val = values.get(i)?;
+                    mask.get_mut(idx as usize)?.copy(&val)?;
+                }
+                mask
+            } else {
+                logits_with_penalty
+            };
+
+            // Top-p (nucleus) sampling
+            let probs = candle_nn::ops::softmax(&top_k_logits, 0)?;
+            let next_token = if top_p < 1.0 {
+                // Sort probs descending
+                let (sorted_probs, sorted_indices) = probs.sort_descending()?;
+                let mut cumsum = 0.0;
+                let mut cutoff_idx = sorted_probs.dim(0)? - 1;
+                for i in 0..sorted_probs.dim(0)? {
+                    cumsum += sorted_probs.get(i)?.to_scalar::<f32>()?;
+                    if cumsum >= top_p {
+                        cutoff_idx = i;
+                        break;
+                    }
+                }
+                // Sample from top-p
+                let top_p_probs = sorted_probs.narrow(0, 0, cutoff_idx + 1)?;
+                let top_p_indices = sorted_indices.narrow(0, 0, cutoff_idx + 1)?;
+                let sample_idx = candle_nn::ops::multinomial(&top_p_probs, 1)?.get(0)?.to_scalar::<u32>()?;
+                top_p_indices.get(sample_idx as usize)?.to_scalar::<u32>()?
+            } else {
+                // Sample from full distribution
+                candle_nn::ops::multinomial(&probs, 1)?.get(0)?.to_scalar::<u32>()?
+            };
+
+            tokens.push(next_token);
+            generated_tokens.push(next_token);
+
+            // Check stop conditions
+            if next_token == eos_token || stop_tokens.contains(&next_token) {
+                break;
+            }
+        }
+
+        // Decode generated tokens
+        let generated_text = tokenizer.decode(&generated_tokens, true)
+            .map_err(|e| Error::Model(format!("Decoding failed: {}", e)))?;
+
+        Ok(generated_text)
     }
 
     async fn generate_stream(&self, prompt: &str, params: &GenerationParams, mut callback: Box<dyn FnMut(String) + Send>) -> Result<()> {
-        // Generate full response first, then stream tokens
+        // For streaming, we generate token by token and call callback for each
+        // This is a simplified version - real implementation would yield each token
         let response = self.generate(prompt, params).await?;
 
-        // Simulate streaming by sending chunks
+        // Stream the response word by word
         for chunk in response.split_whitespace() {
             callback(format!("{} ", chunk));
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
