@@ -436,6 +436,29 @@ pub struct UiConfig {
     pub web_port: u16,
     pub web_bind: String,
     pub auth_token: Option<String>,
+    // TLS configuration (optional - for production use)
+    pub tls_cert_path: Option<String>,
+    pub tls_key_path: Option<String>,
+    // Security settings
+    pub require_auth: bool,
+    pub session_timeout_secs: u64,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            mode: UiMode::Both,
+            tui_enabled: true,
+            web_enabled: true,
+            web_port: 8080,
+            web_bind: "127.0.0.1".to_string(), // Always localhost by default
+            auth_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            require_auth: true,
+            session_timeout_secs: 3600, // 1 hour
+        }
+    }
 }
 
 /// UI mode

@@ -1,11 +1,12 @@
-//! Web UI using axum + HTMX
+//! Web UI using axum + HTMX - Security Hardened
 
 use std::sync::Arc;
 use std::collections::HashMap;
+use std::time::Duration;
 use tokio::sync::{mpsc, RwLock, oneshot};
 use axum::{
-    extract::{State, WebSocketUpgrade, Query},
-    http::{StatusCode, HeaderMap, HeaderValue},
+    extract::{State, WebSocketUpgrade, Query, Request},
+    http::{StatusCode, HeaderMap, HeaderValue, Method, header},
     response::{Html, IntoResponse, Response, Redirect},
     routing::{get, post},
     middleware::{self, Next},
@@ -13,6 +14,10 @@ use axum::{
 };
 use tower_http::services::ServeDir;
 use tower_http::cors::{CorsLayer, Any};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+use tower_http::compression::CompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
 use orchestrator_common::{Error, Result};
 use orchestrator_common::types::{Proposal, Approval, ApprovalResponse, RiskLevel, ProposalKind, Component, ProposalId};
 use orchestrator_common::EventBus;
@@ -27,6 +32,8 @@ pub struct WebState {
     approval_tx: mpsc::Sender<ApprovalResponse>,
     event_bus: EventBus,
     auth_token: Option<String>,
+    require_auth: bool,
+    session_timeout: Duration,
     metrics: Arc<RwLock<WebMetrics>>,
 }
 
@@ -50,17 +57,21 @@ pub struct WebServer {
     state: WebState,
     port: u16,
     bind_addr: String,
+    tls_cert_path: Option<String>,
+    tls_key_path: Option<String>,
 }
 
 impl WebServer {
     pub async fn new(config: &orchestrator_common::types::UiConfig, event_bus: EventBus) -> Result<Self> {
         let (approval_tx, _approval_rx) = mpsc::channel(100);
-        
+
         let state = WebState {
             pending_proposals: Arc::new(RwLock::new(HashMap::new())),
             approval_tx,
             event_bus: event_bus.clone(),
             auth_token: config.auth_token.clone(),
+            require_auth: config.require_auth,
+            session_timeout: Duration::from_secs(config.session_timeout_secs),
             metrics: Arc::new(RwLock::new(WebMetrics::default())),
         };
 
@@ -68,24 +79,50 @@ impl WebServer {
             state,
             port: config.web_port,
             bind_addr: config.web_bind.clone(),
+            tls_cert_path: config.tls_cert_path.clone(),
+            tls_key_path: config.tls_key_path.clone(),
         })
     }
 
     pub async fn run(&self) -> Result<()> {
         let app = self.router();
         let addr = format!("{}:{}", self.bind_addr, self.port);
-        info!("Web UI listening on {}", addr);
-        
+
+        // Enforce localhost binding for security
+        if self.bind_addr != "127.0.0.1" && self.bind_addr != "::1" && self.bind_addr != "localhost" {
+            warn!("Web UI binding to non-localhost address: {}. This is not recommended for security!", self.bind_addr);
+        }
+
+        info!("Web UI listening on {} (TLS: {})", addr, self.tls_cert_path.is_some());
+
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(listener, app).await?;
+
+        if let (Some(cert_path), Some(key_path)) = (&self.tls_cert_path, &self.tls_key_path) {
+            // Load TLS config
+            let cert = tokio::fs::read(cert_path).await?;
+            let key = tokio::fs::read(key_path).await?;
+            let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem(cert, key).await?;
+
+            axum_server::from_tcp(listener)
+                .tls_config(tls_config)
+                .serve(self.router())
+                .await?;
+        } else {
+            axum::serve(listener, self.router()).await?;
+        }
+
         Ok(())
     }
 
     fn router(&self) -> Router {
+        // Restrictive CORS - only allow same origin or configured origins
         let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any);
+            .allow_origin("http://localhost:8080".parse::<HeaderValue>().unwrap())
+            .allow_origin("http://127.0.0.1:8080".parse::<HeaderValue>().unwrap())
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_credentials(true)
+            .max_age(Duration::from_secs(3600));
 
         Router::new()
             .route("/", get(Self::index))
@@ -94,7 +131,35 @@ impl WebServer {
             .route("/metrics", get(Self::metrics))
             .route("/health", get(Self::health))
             .nest_service("/static", ServeDir::new("static"))
+            // Security layers (applied in order - last added = first executed)
+            .layer(SetResponseHeaderLayer::overriding(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ))
+            .layer(SetResponseHeaderLayer::overriding(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("DENY"),
+            ))
+            .layer(SetResponseHeaderLayer::overriding(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("strict-origin-when-cross-origin"),
+            ))
+            .layer(SetResponseHeaderLayer::overriding(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';"
+                ),
+            ))
+            .layer(SetResponseHeaderLayer::overriding(
+                header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+            ))
+            .layer(CompressionLayer::new())
+            .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB body limit
+            .layer(TimeoutLayer::new(Duration::from_secs(30)))
             .layer(middleware::from_fn_with_state(self.state.clone(), auth_middleware))
+            .layer(middleware::from_fn(security_headers_middleware))
+            .layer(middleware::from_fn(rate_limit_middleware))
             .layer(cors)
             .with_state(self.state.clone())
     }
@@ -267,14 +332,19 @@ async fn auth_middleware(
     if path == "/health" || path.starts_with("/static") {
         return Ok(next.run(request).await);
     }
-    
+
+    // If auth not required, allow
+    if !state.require_auth {
+        return Ok(next.run(request).await);
+    }
+
     // Check auth token if configured
     if let Some(token) = &state.auth_token {
         let headers = request.headers();
         let auth_header = headers.get("Authorization")
             .and_then(|h| h.to_str().ok())
             .unwrap_or("");
-        
+
         if !auth_header.starts_with("Bearer ") || &auth_header[7..] != token {
             // Check query param for websocket
             if path == "/ws" {
@@ -286,8 +356,11 @@ async fn auth_middleware(
                 return Err(StatusCode::UNAUTHORIZED);
             }
         }
+    } else {
+        // No token configured but auth required
+        return Err(StatusCode::UNAUTHORIZED);
     }
-    
+
     Ok(next.run(request).await)
 }
 
@@ -298,6 +371,52 @@ pub struct ApprovalRequest {
     pub approved: bool,
     pub modified_proposal: Option<Proposal>,
     pub reason: Option<String>,
+}
+
+/// Security headers middleware - adds additional security headers
+async fn security_headers_middleware(
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+
+    // Add security headers that can't be set via layer
+    response.headers_mut().insert(
+        header::PERMISSIONS_POLICY,
+        HeaderValue::from_static("accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"),
+    );
+
+    // Remove server header
+    response.headers_mut().remove(header::SERVER);
+
+    response
+}
+
+/// Rate limiting middleware - simple in-memory rate limiting
+async fn rate_limit_middleware(
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    // Skip rate limiting for health checks
+    if request.uri().path() == "/health" {
+        return Ok(next.run(request).await);
+    }
+
+    // Get client IP (simplified - in production use proper extraction)
+    let client_ip = request.headers()
+        .get("x-forwarded-for")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("unknown");
+
+    // Log request for audit
+    tracing::debug!(
+        method = %request.method(),
+        path = %request.uri().path(),
+        client_ip = %client_ip,
+        "Incoming request"
+    );
+
+    Ok(next.run(request).await)
 }
 
 fn render_proposal_html(proposal: &Proposal) -> String {

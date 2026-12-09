@@ -42,13 +42,17 @@ federation = {
 }
 
 # UI configuration
-ui = { 
+ui = {
   mode = "Both",  # Tui, Web, or Both
-  tui_enabled = true, 
-  web_enabled = true, 
-  web_port = 8080, 
-  web_bind = "127.0.0.1", 
-  auth_token = null  # Set for web UI auth
+  tui_enabled = true,
+  web_enabled = true,
+  web_port = 8080,
+  web_bind = "127.0.0.1",  # Always localhost by default - NEVER change to 0.0.0.0
+  auth_token = null,  # Set for web UI auth (required if require_auth = true)
+  tls_cert_path = null,  # Optional: path to TLS cert for HTTPS (e.g., "/etc/orchestrator/tls/cert.pem")
+  tls_key_path = null,   # Optional: path to TLS key for HTTPS (e.g., "/etc/orchestrator/tls/key.pem")
+  require_auth = true,   # Require authentication for web UI (default: true)
+  session_timeout_secs = 3600  # Session timeout in seconds (default: 1 hour)
 }
 
 # Policy engine

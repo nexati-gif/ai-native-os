@@ -62,6 +62,10 @@ in {
       webPort = lib.mkOption { type = lib.types.int; default = 8080; };
       webBind = lib.mkOption { type = lib.types.str; default = "127.0.0.1"; };
       authToken = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
+      tlsCertPath = lib.mkOption { type = lib.types.nullOr lib.types.path; default = null; };
+      tlsKeyPath = lib.mkOption { type = lib.types.nullOr lib.types.path; default = null; };
+      requireAuth = lib.mkOption { type = lib.types.bool; default = true; };
+      sessionTimeoutSecs = lib.mkOption { type = lib.types.int; default = 3600; };
     };
     policy = {
       engine = lib.mkOption {
@@ -116,7 +120,7 @@ idle_timeout_secs = ${toString cfg.idleTimeout}
 passive_mode = { enabled = ${toString cfg.passive.enable}, poll_interval_ms = ${toString cfg.passive.pollIntervalMs}, events_buffer_size = ${toString cfg.passive.eventsBufferSize}, persist_interval_secs = ${toString cfg.passive.persistIntervalSecs}, collectors = [] }
 active_mode = { max_concurrent_cycles = ${toString cfg.active.maxConcurrentCycles}, proposal_timeout_secs = ${toString cfg.active.proposalTimeoutSecs}, sandbox_timeout_secs = ${toString cfg.active.sandboxTimeoutSecs}, validation_timeout_secs = ${toString cfg.active.validationTimeoutSecs}, auto_promote_on_success = ${toString cfg.active.autoPromoteOnSuccess} }
 federation = { enabled = ${toString config.orchestrator.federation.enable}, tailscale_auth_key = null, sync_interval_secs = ${toString config.orchestrator.federation.syncInterval}, automerge_doc_path = "${config.orchestrator.federation.automergePath}", git_remote = ${lib.optionalString (config.orchestrator.federation.gitRemote != null) ("\"" + config.orchestrator.federation.gitRemote + "\"")} "null", git_branch = "${config.orchestrator.federation.gitBranch}" }
-ui = { mode = "${cfg.ui.mode}", tui_enabled = ${toString cfg.ui.tuiEnabled}, web_enabled = ${toString cfg.ui.webEnabled}, web_port = ${toString cfg.ui.webPort}, web_bind = "${cfg.ui.webBind}", auth_token = ${lib.optionalString (cfg.ui.authToken != null) ("\"" + cfg.ui.authToken + "\"")} "null" }
+ui = { mode = "${cfg.ui.mode}", tui_enabled = ${toString cfg.ui.tuiEnabled}, web_enabled = ${toString cfg.ui.webEnabled}, web_port = ${toString cfg.ui.webPort}, web_bind = "${cfg.ui.webBind}", auth_token = ${lib.optionalString (cfg.ui.authToken != null) ("\"" + cfg.ui.authToken + "\"")} "null", tls_cert_path = ${lib.optionalString (cfg.ui.tlsCertPath != null) ("\"" + cfg.ui.tlsCertPath + "\"")} "null", tls_key_path = ${lib.optionalString (cfg.ui.tlsKeyPath != null) ("\"" + cfg.ui.tlsKeyPath + "\"")} "null", require_auth = ${toString cfg.ui.requireAuth}, session_timeout_secs = ${toString cfg.ui.sessionTimeoutSecs} }
 policy = { engine = "${cfg.policy.engine}", policies_dir = "${cfg.policy.policiesDir}", default_deny = ${toString cfg.policy.defaultDeny} }
 sandbox = { backend = "${config.orchestrator.sandbox.backend}", firecracker = { vcpus = ${toString config.orchestrator.sandbox.firecracker.vcpus}, memory_mib = ${toString config.orchestrator.sandbox.firecracker.memoryMiB}, kernel_path = "${config.orchestrator.sandbox.firecracker.kernelPath}", initrd_path = "${config.orchestrator.sandbox.firecracker.initrdPath}", rootfs_path = "${config.orchestrator.sandbox.firecracker.rootfsPath}", boot_args = "${config.orchestrator.sandbox.firecracker.bootArgs}" }, qemu = { vcpus = ${toString config.orchestrator.sandbox.qemu.vcpus}, memory_mib = ${toString config.orchestrator.sandbox.qemu.memoryMiB}, kernel_path = "${config.orchestrator.sandbox.qemu.kernelPath}", initrd_path = "${config.orchestrator.sandbox.qemu.initrdPath}", disk_path = "${config.orchestrator.sandbox.qemu.diskPath}", enable_kvm = ${toString config.orchestrator.sandbox.qemu.enableKvm} }, warm_pool_size = ${toString config.orchestrator.sandbox.warmPoolSize} }
 EOF

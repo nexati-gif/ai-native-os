@@ -22,26 +22,26 @@ description = "AI-Native Operating System Orchestrator"
 authors = ["Your Name <your@email.com>"]
 
 [workspace.dependencies]
-# Core
-tokio = { version = "1.38", features = ["full", "tracing"] }
+# Core - Updated to latest secure versions
+tokio = { version = "1.40", features = ["full", "tracing"] }
 tracing = { version = "0.1", features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "0.8"
+toml = "1.0"
 config = "0.14"
 async-trait = "0.1"
 crossbeam = "0.8"
 parking_lot = "0.12"
-dashmap = "5.5"
+dashmap = "6.0"
 
 # CLI / Config
 clap = { version = "4.5", features = ["derive", "env"] }
 
 # Embedded DB
-redb = { version = "2.0.0-beta0" }
+redb = { version = "2.0", features = [] }
 
 # eBPF
 aya = { version = "0.16" }
@@ -57,39 +57,39 @@ libc = "0.2"
 tokio-process = "0.2"
 command-group = "5.0"
 
-# HTTP / Web UI
+# HTTP / Web UI - Updated to latest secure versions
 axum = { version = "0.7", features = ["ws", "json", "form"] }
 tower = { version = "0.4", features = ["full"] }
-tower-http = { version = "0.5", features = ["fs", "trace", "cors"] }
+tower-http = { version = "0.5", features = ["fs", "trace", "cors", "limit", "timeout", "compression"] }
 hyper = { version = "1.0", features = ["full"] }
-tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.22", features = ["native-tls", "rustls-tls"] }
 
 # TUI
-ratatui = "0.26"
-crossterm = "0.27"
+ratatui = "0.28"
+crossterm = "0.28"
 
 # Inference (candle)
-candle-core = { version = "0.6", features = ["cuda", "metal", "mkl"] }
-candle-nn = { version = "0.6", features = ["cuda", "metal", "mkl"] }
-candle-transformers = { version = "0.6", features = ["cuda", "metal", "mkl"] }
-tokenizers = "0.15"
-hf-hub = { version = "0.3" }
+candle-core = { version = "0.8", features = ["cuda", "metal", "mkl"] }
+candle-nn = { version = "0.8", features = ["cuda", "metal", "mkl"] }
+candle-transformers = { version = "0.8", features = ["cuda", "metal", "mkl"] }
+tokenizers = "0.21"
+hf-hub = { version = "0.5" }
 
 # Vector DB / RAG
-qdrant-client = { version = "1.8", features = ["default"] }
+qdrant-client = { version = "1.15", features = ["default"] }
 
 # Federation
 # tailscale = { version = "0.1", git = "https://github.com/tailscale/tailscale-go" }  # requires auth
 automerge = { version = "0.3" }
-git2 = "0.18"
+git2 = "0.19"
 
 # Policy
 opa-wasm = "0.3"
 
 # Metrics / Validation
-statrs = "0.16"
+statrs = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1.7", features = ["v4", "serde", "fast-rng"] }
+uuid = { version = "1.8", features = ["v4", "serde", "fast-rng"] }
 
 # Testing
 tempfile = "3.8"
